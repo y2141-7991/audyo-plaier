@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::downloader::{
-    client::{Result, YoutubeClient, YtdlError},
+    client::{FormatResponse, Result, YoutubeClient, YtdlError},
     media_downloader::{Downloader, generate_filename},
 };
 use crate::lyrics::{lrclib, store};
@@ -10,20 +10,18 @@ use crate::paths::data_dir;
 pub struct YoutubeFacade {
     client: YoutubeClient,
     downloader: Downloader,
-    pub output_dir: PathBuf,
 }
 
 impl YoutubeFacade {
     pub fn new() -> Self {
-        let ytb_client = YoutubeClient::default_visionos();
-        let downloader = Downloader::new();
-        let output_dir = data_dir().join("audio");
-
         Self {
-            client: ytb_client,
-            downloader: downloader,
-            output_dir: output_dir,
+            client: YoutubeClient::new(),
+            downloader: Downloader::new(),
         }
+    }
+    /// Where downloaded tracks are saved.
+    pub fn audio_dir() -> PathBuf {
+        data_dir().join("audio")
     }
     pub async fn download_audio(&self, video_id: &str) -> Result<()> {
         // Some visitor sessions get a YouTube experiment that refuses the stream after
@@ -33,17 +31,21 @@ impl YoutubeFacade {
         let (video_info, output_path) = loop {
             attempt += 1;
             let video_info = self.client.get_video_info(video_id).await?;
-            let output_path = self
-                .output_dir
-                .join(generate_filename(&video_info.title, "m4a"));
-            let format = select_best_format(video_info.formats.clone())
-                .ok_or(YtdlError::NoSuitableFormat)?;
+            let output_path = Self::audio_dir().join(generate_filename(&video_info.title, "m4a"));
+            let format =
+                select_best_format(&video_info.formats).ok_or(YtdlError::NoSuitableFormat)?;
+            let url = format.url.as_deref().ok_or(YtdlError::NoSuitableFormat)?;
             match self
                 .downloader
-                .download(&format, &output_path, self.client.user_agent())
+                .download(
+                    url,
+                    format.content_length(),
+                    &output_path,
+                    self.client.user_agent(),
+                )
                 .await
             {
-                Ok(_) => break (video_info, output_path),
+                Ok(()) => break (video_info, output_path),
                 Err(e) if attempt < ATTEMPTS && e.is_forbidden() => continue,
                 Err(e) => return Err(e),
             }
@@ -61,30 +63,19 @@ impl YoutubeFacade {
         }
         Ok(())
     }
-    pub fn extract_video_id_from_url(&self, url: &str) -> Option<String> {
-        YoutubeClient::extract_video_id(url)
-    }
 }
 
 /// Prefers audio-only AAC (`audio/mp4`, e.g. itag 140), which rodio decodes and is what
 /// the `.m4a` name promises, then a muxed MP4 with AAC audio. Opus/WebM is skipped:
 /// symphonia has no Opus decoder.
-fn select_best_format(
-    formats: Vec<crate::downloader::client::FormatResponse>,
-) -> Option<crate::downloader::client::FormatResponse> {
-    let mut aac = Vec::new();
-    let mut progressive = Vec::new();
-    for format in formats {
-        if format.url.is_none() {
-            continue;
-        }
-        if format.is_aac_audio() {
-            aac.push(format);
-        } else if format.is_progressive_audio() {
-            progressive.push(format);
-        }
-    }
-    aac.into_iter()
+fn select_best_format(formats: &[FormatResponse]) -> Option<&FormatResponse> {
+    let with_url = || formats.iter().filter(|f| f.url.is_some());
+    with_url()
+        .filter(|f| f.is_aac_audio())
         .max_by_key(|f| f.bitrate())
-        .or_else(|| progressive.into_iter().max_by_key(|f| f.bitrate()))
+        .or_else(|| {
+            with_url()
+                .filter(|f| f.is_progressive_audio())
+                .max_by_key(|f| f.bitrate())
+        })
 }

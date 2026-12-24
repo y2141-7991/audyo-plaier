@@ -1,8 +1,8 @@
 use ratatui::widgets::ListState;
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
-use std::{sync::mpsc, time::Instant};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::audyo::service::AudioEvent;
 use crate::downloader::music_search::Song;
@@ -10,27 +10,27 @@ use crate::lyrics::{Lyrics, lrclib, store};
 use crate::ui::donut::Donut;
 use crate::{AudioFolder, AudioService, Focus, downloader::facade::YoutubeFacade};
 
-pub struct App<'a> {
+/// Number of buttons in the control row.
+pub const BUTTON_COUNT: usize = 6;
+
+pub struct App {
     pub folder_state: ListState,
 
     pub audio_service: AudioService,
     pub audio_folder: AudioFolder,
-    pub buttons: Vec<&'a str>,
     pub button_index: usize,
     pub focus: Focus,
     pub tick_rate: Duration,
     pub should_quit: bool,
     pub text: TextInput,
 
-    pub ytb_facade: YoutubeFacade,
-    pub loop_mode: LoopMode,
+    pub ytb_facade: Arc<YoutubeFacade>,
     pub volume: Volume,
     pub mute_sound: MuteSound,
     pub last_toggle_volume: Instant,
     pub tx: mpsc::Sender<SignalMessage>,
     rx: mpsc::Receiver<SignalMessage>,
     pub show_help: bool,
-    pub sparkline_points: Signal<RandomSignal>,
     pub donut: Donut,
     pub lyrics: LyricsState,
     pub show_lyrics: bool,
@@ -150,47 +150,32 @@ impl TextInput {
     }
 }
 
-impl App<'_> {
+impl App {
     pub fn new() -> Self {
-        let ytb_facade = YoutubeFacade::new();
-
-        let audio_folder = AudioFolder::new().path(format!(
-            "{}/*",
-            ytb_facade.output_dir.display().to_string().clone()
-        ));
+        let audio_folder =
+            AudioFolder::new().path(format!("{}/*", YoutubeFacade::audio_dir().display()));
         let mut folder_state = ListState::default();
         folder_state.select(Some(0));
 
         let (tx, rx) = mpsc::channel();
-        let audio_service = AudioService::new();
-
-        let mut vec_signal = RandomSignal::new(0, 100);
-        let sparkline_points = vec_signal.by_ref().take(200).collect::<Vec<_>>();
 
         Self {
             folder_state,
-            audio_service: audio_service,
-            audio_folder: audio_folder,
-            buttons: vec![],
+            audio_service: AudioService::new(),
+            audio_folder,
             button_index: 0,
             focus: Focus::FolderList,
             tick_rate: Duration::from_millis(80),
             should_quit: false,
             text: TextInput::new(),
-            ytb_facade: ytb_facade,
-            loop_mode: LoopMode::Single,
+            ytb_facade: Arc::new(YoutubeFacade::new()),
             volume: Volume::Normal,
             mute_sound: MuteSound::Off,
             last_toggle_volume: Instant::now(),
-            tx: tx,
-            rx: rx,
+            tx,
+            rx,
             show_help: false,
-            sparkline_points: Signal {
-                source: vec_signal,
-                points: sparkline_points,
-                tick_rate: 2,
-            },
-            donut: Donut::new(),
+            donut: Donut::default(),
             lyrics: LyricsState {
                 track: None,
                 status: LyricsStatus::NotFound,
@@ -206,8 +191,7 @@ impl App<'_> {
         self.audio_service.playlist = self.audio_folder.files.clone();
     }
     pub fn toggle_mode(&mut self) {
-        self.loop_mode = self.loop_mode.next();
-        self.audio_service.loop_mode = self.loop_mode;
+        self.audio_service.loop_mode = self.audio_service.loop_mode.next();
     }
     pub fn notify(&mut self, kind: ToastKind, text: impl Into<String>) {
         self.toast = Some(Toast {
@@ -255,7 +239,6 @@ impl App<'_> {
                         }
                     }
                 }
-                SignalMessage::UpdateIndex(index) => self.folder_state.select(Some(index)),
                 SignalMessage::Lyrics { track, lyrics } => {
                     if lyrics.is_none() {
                         self.lyrics.not_found.insert(track.clone());
@@ -272,19 +255,19 @@ impl App<'_> {
     pub fn toggle_mute(&mut self) {
         if self.mute_sound == MuteSound::Off {
             self.audio_service.mute();
-            self.mute_sound = self.mute_sound.on();
+            self.mute_sound = MuteSound::On;
         } else {
             self.audio_service.unmute();
-            self.mute_sound = self.mute_sound.off();
+            self.mute_sound = MuteSound::Off;
         }
     }
     pub fn toggle_increase_vol(&mut self) {
-        self.volume = self.volume.up();
+        self.volume = Volume::Up;
         self.audio_service.increase_vol();
         self.last_toggle_volume = Instant::now();
     }
     pub fn toggle_decrease_vol(&mut self) {
-        self.volume = self.volume.down();
+        self.volume = Volume::Down;
         self.audio_service.decrease_vol();
         self.last_toggle_volume = Instant::now();
     }
@@ -292,14 +275,11 @@ impl App<'_> {
         if self.audio_service.audio_event == AudioEvent::Play {
             self.donut.tick();
         }
-        match self.loop_mode {
-            LoopMode::Single => {
-                self.audio_service.single_mode();
-            }
+        match self.audio_service.loop_mode {
+            LoopMode::Single => self.audio_service.single_mode(),
             LoopMode::Playlist | LoopMode::Shuffle => {
-                let updated_idx = self.audio_service.playlist_mode();
-                if let Some(idx) = updated_idx {
-                    let _ = self.tx.send(SignalMessage::UpdateIndex(idx));
+                if let Some(idx) = self.audio_service.playlist_mode() {
+                    self.folder_state.select(Some(idx));
                 }
             }
         }
@@ -366,36 +346,14 @@ impl LoopMode {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Volume {
     Up,
     Down,
     Normal,
 }
 
-impl PartialEq for Volume {
-    fn eq(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (Volume::Up, Volume::Up)
-                | (Volume::Down, Volume::Down)
-                | (Volume::Normal, Volume::Normal)
-        )
-    }
-    fn ne(&self, other: &Self) -> bool {
-        !self.eq(other)
-    }
-}
 impl Volume {
-    pub fn up(&self) -> Self {
-        Self::Up
-    }
-    pub fn down(&self) -> Self {
-        Self::Down
-    }
-    pub fn normal(&self) -> Self {
-        Self::Normal
-    }
     pub fn text(&self) -> &'static str {
         match self {
             Self::Down => "⬇️",
@@ -405,28 +363,18 @@ impl Volume {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MuteSound {
     On,
     Off,
 }
+
 impl MuteSound {
-    pub fn on(&self) -> Self {
-        Self::On
-    }
-    pub fn off(&self) -> Self {
-        Self::Off
-    }
     pub fn text(&self) -> &'static str {
         match self {
             Self::On => "🔇",
             Self::Off => "🔉",
         }
-    }
-}
-
-impl PartialEq for MuteSound {
-    fn eq(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Off, Self::Off) | (Self::On, Self::On))
     }
 }
 
@@ -440,46 +388,8 @@ pub enum SignalMessage {
         query: String,
         result: Result<Vec<Song>, String>,
     },
-    UpdateIndex(usize),
     Lyrics {
         track: String,
         lyrics: Option<Lyrics>,
     },
-}
-
-pub struct Signal<I: Iterator> {
-    source: I,
-    pub points: Vec<I::Item>,
-    tick_rate: usize,
-}
-impl<I> Signal<I>
-where
-    I: Iterator,
-{
-    fn on_tick(&mut self) {
-        self.points.drain(0..self.tick_rate);
-        self.points
-            .extend(self.source.by_ref().take(self.tick_rate));
-    }
-}
-
-#[derive(Clone)]
-pub struct RandomSignal {
-    distribution: rand::distr::Uniform<u64>,
-    rng: rand::rngs::ThreadRng,
-}
-impl RandomSignal {
-    pub fn new(lower: u64, upper: u64) -> Self {
-        Self {
-            distribution: rand::distr::Uniform::new(lower, upper).expect("invalid range"),
-            rng: rand::rng(),
-        }
-    }
-}
-impl Iterator for RandomSignal {
-    type Item = u64;
-    fn next(&mut self) -> Option<u64> {
-        use rand::distr::Distribution;
-        Some(self.distribution.sample(&mut self.rng))
-    }
 }

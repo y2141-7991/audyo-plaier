@@ -9,15 +9,10 @@ use glob::glob;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style, palette::tailwind},
-    symbols::bar::NINE_LEVELS,
-    text::Span,
-    widgets::{Block, Borders, List, ListItem, Paragraph, Sparkline},
-};
-use ratatui::{
-    text::Line,
-    widgets::{Clear, Gauge, Padding, Wrap},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, Padding, Paragraph, Wrap},
 };
 
 mod audyo;
@@ -26,7 +21,7 @@ use audyo::service::AudioService;
 mod app;
 use app::App;
 
-use crate::app::{LyricsStatus, SearchStage, ToastKind};
+use crate::app::{BUTTON_COUNT, LyricsStatus, SearchStage, ToastKind};
 use crate::audyo::service::AudioEvent;
 use crate::downloader::media_downloader::generate_filename;
 use crate::ui::lyrics::LyricsView;
@@ -89,43 +84,7 @@ enum Focus {
     Popup,
 }
 
-impl<'a> App<'a> {
-    fn next_folder(&mut self) {
-        let i = match self.folder_state.selected() {
-            Some(i) => (i + 1) % self.audio_folder.files.len(),
-            None => 0,
-        };
-        self.folder_state.select(Some(i));
-    }
-
-    fn prev_folder(&mut self) {
-        let i = match self.folder_state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    self.audio_folder.files.len() - 1
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.folder_state.select(Some(i));
-    }
-
-    fn next_button(&mut self) {
-        self.button_index = (self.button_index + 1) % self.buttons.len();
-    }
-
-    fn prev_button(&mut self) {
-        self.button_index = if self.button_index == 0 {
-            self.buttons.len() - 1
-        } else {
-            self.button_index - 1
-        };
-    }
-}
-
-impl App<'_> {
+impl App {
     fn render_main_page(&mut self, frame: &mut ratatui::Frame) {
         let horizontal =
             Layout::horizontal([Constraint::Percentage(25), Constraint::Percentage(75)])
@@ -150,13 +109,13 @@ impl App<'_> {
         }
         self.render_toast(frame);
     }
-    fn render_donut(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        let track = if let Some(extract_track_name) = &self.audio_service.current_audio {
-            let split_str = extract_track_name.split("/").collect::<Vec<_>>();
-            split_str[split_str.len() - 1]
-        } else {
-            ""
-        };
+    fn render_donut(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let track = self
+            .audio_service
+            .current_audio
+            .as_deref()
+            .map(file_name)
+            .unwrap_or_default();
         let status = match self.audio_service.audio_event {
             AudioEvent::Pause => "◼ Paused",
             AudioEvent::Play => "▶ Now playing",
@@ -184,19 +143,13 @@ impl App<'_> {
             .audio_folder
             .files
             .iter()
-            .map(|f| {
-                let name = std::path::Path::new(f)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| f.clone());
-                ListItem::new(name)
-            })
+            .map(|f| ListItem::new(file_name(f)))
             .collect();
 
         let block = Block::default()
             .borders(Borders::ALL)
             .title("Queue")
-            .title_alignment(ratatui::layout::Alignment::Center);
+            .title_alignment(Alignment::Center);
         let hs = Style::default().fg(Color::Black).bg(Color::Green);
 
         let folder_list = List::new(folder_items)
@@ -207,18 +160,19 @@ impl App<'_> {
         self.render_help_box(frame, area);
     }
 
-    fn render_button(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        self.buttons = vec![
+    fn render_button(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let buttons: [&str; BUTTON_COUNT] = [
             self.mute_sound.text(),
             self.volume.text(),
             "⏮️",
             "⏯️",
             "⏭️",
-            self.loop_mode.text(),
+            self.audio_service.loop_mode.text(),
         ];
-        let button_chunks = Layout::horizontal([Constraint::Percentage(20); 6]).split(area);
+        let button_chunks =
+            Layout::horizontal([Constraint::Percentage(20); BUTTON_COUNT]).split(area);
 
-        for (i, button) in self.buttons.iter().enumerate() {
+        for (i, button) in buttons.into_iter().enumerate() {
             let is_selected = self.focus == Focus::Buttons && self.button_index == i;
             let style = if is_selected {
                 Style::default()
@@ -239,28 +193,24 @@ impl App<'_> {
             ])
             .split(inner);
 
-            let p = Paragraph::new(*button)
+            let p = Paragraph::new(button)
                 .style(style)
-                .alignment(ratatui::layout::Alignment::Center);
+                .alignment(Alignment::Center);
 
             frame.render_widget(p, vertical[1]);
             frame.render_widget(block, button_chunks[i]);
         }
     }
-    fn render_progress_bar(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        let elapsed_time = formart_duration(self.audio_service.get_current_position());
-        let total = formart_duration(Duration::new(self.audio_service.length as u64, 0));
-        let ratio = if self.audio_service.length == 0 {
+    fn render_progress_bar(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let position = self.audio_service.get_current_position();
+        let length = self.audio_service.length;
+        let ratio = if length == 0 {
             0.0
-        } else if (self.audio_service.get_current_position().as_secs_f64()
-            / self.audio_service.length as f64)
-            > 1.0
-        {
-            1.0
         } else {
-            self.audio_service.get_current_position().as_secs_f64()
-                / self.audio_service.length as f64
+            (position.as_secs_f64() / length as f64).min(1.0)
         };
+        let elapsed_time = format_duration(position);
+        let total = format_duration(Duration::from_secs(length as u64));
 
         let span = Span::styled(
             format!("{}/{}", elapsed_time, total),
@@ -275,7 +225,7 @@ impl App<'_> {
     }
 
     fn render_search_popup(&mut self, frame: &mut ratatui::Frame) {
-        let area = _popup(frame.area(), 60, 60);
+        let area = popup(frame.area(), 60, 60);
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -317,8 +267,7 @@ impl App<'_> {
                     .audio_folder
                     .files
                     .iter()
-                    .filter_map(|f| std::path::Path::new(f).file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
+                    .map(|f| file_name(f))
                     .collect();
                 let dim = Style::default().fg(Color::DarkGray);
                 let items: Vec<ListItem> = songs
@@ -397,82 +346,60 @@ impl App<'_> {
         frame.render_widget(Clear, area);
         frame.render_widget(paragraph, area);
     }
-    fn render_help_popup(&mut self, frame: &mut ratatui::Frame) {
-        let area = _popup(frame.area(), 25, 50);
-        let help_lines = vec![
-            Line::from(vec![Span::styled(
-                "  NAVIGATION",
-                Style::default().fg(Color::Yellow),
-            )]),
-            Line::from(vec![
-                Span::styled("    Tab    ", Style::default().fg(Color::Cyan)),
-                Span::raw("Switch focus"),
-            ]),
-            Line::from(vec![
-                Span::styled("    j/↓    ", Style::default().fg(Color::Cyan)),
-                Span::raw("Next track"),
-            ]),
-            Line::from(vec![
-                Span::styled("    k/↑    ", Style::default().fg(Color::Cyan)),
-                Span::raw("Previous track"),
-            ]),
-            Line::from(""),
-            Line::from(vec![Span::styled(
-                "  PLAYBACK",
-                Style::default().fg(Color::Yellow),
-            )]),
-            Line::from(vec![
-                Span::styled("    Space  ", Style::default().fg(Color::Cyan)),
-                Span::raw("Activate button, change mode"),
-            ]),
-            Line::from(vec![
-                Span::styled("    ↑/↓    ", Style::default().fg(Color::Cyan)),
-                Span::raw("Up down volume of second button"),
-            ]),
-            Line::from(""),
-            Line::from(vec![Span::styled(
-                "  DOWNLOAD",
-                Style::default().fg(Color::Yellow),
-            )]),
-            Line::from(vec![
-                Span::styled("    s      ", Style::default().fg(Color::Cyan)),
-                Span::raw("Search songs / paste link"),
-            ]),
-            Line::from(vec![
-                Span::styled("    Enter  ", Style::default().fg(Color::Cyan)),
-                Span::raw("Search, download selected"),
-            ]),
-            Line::from(vec![
-                Span::styled("    j/k    ", Style::default().fg(Color::Cyan)),
-                Span::raw("Select a result"),
-            ]),
-            Line::from(vec![
-                Span::styled("    Esc    ", Style::default().fg(Color::Cyan)),
-                Span::raw("Back, close"),
-            ]),
-            Line::from(""),
-            Line::from(vec![Span::styled(
-                "  OTHER",
-                Style::default().fg(Color::Yellow),
-            )]),
-            Line::from(vec![
-                Span::styled("    L      ", Style::default().fg(Color::Cyan)),
-                Span::raw("Toggle lyrics"),
-            ]),
-            Line::from(vec![
-                Span::styled("    r      ", Style::default().fg(Color::Cyan)),
-                Span::raw("Reload folder"),
-            ]),
-            Line::from(vec![
-                Span::styled("    q      ", Style::default().fg(Color::Cyan)),
-                Span::raw("Quit"),
-            ]),
-            Line::from(vec![
-                Span::styled("    /      ", Style::default().fg(Color::Cyan)),
-                Span::raw("Close help"),
-            ]),
+    fn render_help_popup(&self, frame: &mut ratatui::Frame) {
+        const SECTIONS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "NAVIGATION",
+                &[
+                    ("Tab", "Switch focus"),
+                    ("j/↓", "Next track"),
+                    ("k/↑", "Previous track"),
+                ],
+            ),
+            (
+                "PLAYBACK",
+                &[
+                    ("Space", "Activate button, change mode"),
+                    ("↑/↓", "Up down volume of second button"),
+                ],
+            ),
+            (
+                "DOWNLOAD",
+                &[
+                    ("s", "Search songs / paste link"),
+                    ("Enter", "Search, download selected"),
+                    ("j/k", "Select a result"),
+                    ("Esc", "Back, close"),
+                ],
+            ),
+            (
+                "OTHER",
+                &[
+                    ("L", "Toggle lyrics"),
+                    ("r", "Reload folder"),
+                    ("q", "Quit"),
+                    ("/", "Close help"),
+                ],
+            ),
         ];
+        let mut help_lines = Vec::new();
+        for (i, (title, keys)) in SECTIONS.iter().enumerate() {
+            if i > 0 {
+                help_lines.push(Line::default());
+            }
+            help_lines.push(Line::styled(
+                format!("  {title}"),
+                Style::default().fg(Color::Yellow),
+            ));
+            for (key, action) in *keys {
+                help_lines.push(Line::from(vec![
+                    Span::styled(format!("    {key:<7}"), Style::default().fg(Color::Cyan)),
+                    Span::raw(*action),
+                ]));
+            }
+        }
 
+        let area = popup(frame.area(), 25, 50);
         let help = Paragraph::new(help_lines).block(
             Block::default()
                 .borders(Borders::ALL)
@@ -483,7 +410,7 @@ impl App<'_> {
         frame.render_widget(help, area);
     }
 
-    fn render_help_box(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+    fn render_help_box(&self, frame: &mut ratatui::Frame, area: Rect) {
         let area = length_box(area, 10, 3);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -496,29 +423,38 @@ impl App<'_> {
     }
 }
 
-fn _popup(area: Rect, per_x: u16, per_y: u16) -> Rect {
-    let vertical =
-        Layout::vertical([Constraint::Percentage(per_y)]).flex(ratatui::layout::Flex::Center);
-    let horizontal =
-        Layout::horizontal([Constraint::Percentage(per_x)]).flex(ratatui::layout::Flex::Center);
-    let [area] = vertical.areas(area);
-    let [area] = horizontal.areas(area);
-    area
-}
-fn length_box(area: Rect, len_x: u16, len_y: u16) -> Rect {
-    let vertical = Layout::vertical([Constraint::Length(len_y)]).flex(ratatui::layout::Flex::End);
-    let horizontal =
-        Layout::horizontal([Constraint::Length(len_x)]).flex(ratatui::layout::Flex::End);
-    let [area] = vertical.areas(area);
-    let [area] = horizontal.areas(area);
+/// Centered box taking the given percentages of `area`.
+fn popup(area: Rect, per_x: u16, per_y: u16) -> Rect {
+    let [area] = Layout::vertical([Constraint::Percentage(per_y)])
+        .flex(Flex::Center)
+        .areas(area);
+    let [area] = Layout::horizontal([Constraint::Percentage(per_x)])
+        .flex(Flex::Center)
+        .areas(area);
     area
 }
 
-fn formart_duration(d: Duration) -> String {
-    let total_secs = d.as_secs();
-    let minutes = total_secs / 60;
-    let seconds = total_secs % 60;
-    format!("{:02}:{:02}", minutes, seconds)
+/// Box of a fixed size in the bottom-right corner of `area`.
+fn length_box(area: Rect, len_x: u16, len_y: u16) -> Rect {
+    let [area] = Layout::vertical([Constraint::Length(len_y)])
+        .flex(Flex::End)
+        .areas(area);
+    let [area] = Layout::horizontal([Constraint::Length(len_x)])
+        .flex(Flex::End)
+        .areas(area);
+    area
+}
+
+/// Last component of a path, for display.
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
 #[tokio::main]

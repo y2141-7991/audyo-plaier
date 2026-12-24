@@ -1,270 +1,101 @@
-use async_trait::async_trait;
-use reqwest::{
-    Client,
-    header::{HeaderMap, HeaderValue},
-};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::LazyLock;
 use thiserror::Error;
 
 use crate::downloader::music_search;
 
-#[derive(Clone, Debug)]
-struct ClientConfig {
-    client_name: String,
-    client_version: String,
-    user_agent: String,
-    language: String,
-    country: String,
-    extra_config: Value,
-}
-
-#[async_trait]
-trait ClientStrategy: Send + Sync {
-    fn config(&self) -> &ClientConfig;
-    fn build_payload(&self, video_id: &str) -> Value;
-    fn build_headers(&self, base_url: &'static str) -> HeaderMap;
-    fn client_name(&self) -> &str;
-    fn client_number(&self) -> u32;
-    /// Clients whose player answers only for a visitor session.
-    fn needs_visitor_data(&self) -> bool {
-        false
-    }
-}
-
-pub struct AndroidClient {
-    client_config: ClientConfig,
-}
-
-impl AndroidClient {
-    fn new() -> Self {
-        Self {
-            client_config: ClientConfig {
-                client_name: "ANDROID".to_string(),
-                client_version: "20.10.38".to_string(),
-                user_agent: "com.google.android.youtube/20.10.38 (Linux; Android 13)".to_string(),
-                language: "en".to_string(),
-                country: "US".to_string(),
-                extra_config: json!({
-                    "androidSdkVersion": 33,
-                    "osName": "Android",
-                    "osVersion": "13",
-                    "platform": "MOBILE",
-                    "deviceMake": "Google",
-                    "deviceModel": "Pixel 7"
-                }),
-            },
-        }
-    }
-}
-
-impl Default for AndroidClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ClientStrategy for AndroidClient {
-    fn config(&self) -> &ClientConfig {
-        &self.client_config
-    }
-    fn build_payload(&self, video_id: &str) -> Value {
-        json!({
-            "videoId": video_id,
-            "context": {
-                "client": {
-                    "hl": self.client_config.language,
-                    "gl": self.client_config.country,
-                    "clientName": self.client_config.client_name,
-                    "clientVersion": self.client_config.client_version,
-                    "androidSdkVersion": self.client_config.extra_config["androidSdkVersion"],
-                    "osName": self.client_config.extra_config["osName"],
-                    "osVersion": self.client_config.extra_config["osVersion"],
-                    "platform": self.client_config.extra_config["platform"],
-                    "deviceMake": self.client_config.extra_config["deviceMake"],
-                    "deviceModel": self.client_config.extra_config["deviceMake"],
-                    "userAgent": self.client_config.user_agent,
-                },
-                "user": {
-                    "lockedSafetyMode": false
-                },
-                "request": {
-                    "useSsl": true
-                }
-            },
-            "playbackContext": {
-                "contentPlaybackContext": {
-                    "signatureTimestamp": 20438
-                }
-            }
-        })
-    }
-    fn build_headers(&self, base_url: &'static str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "User-Agent",
-            HeaderValue::from_str(&self.client_config.user_agent).unwrap(),
-        );
-        headers.insert("Accept", HeaderValue::from_static("*/*"));
-        headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-        headers.insert("X-Youtube-Client-Name", HeaderValue::from_static("3"));
-        headers.insert(
-            "X-Youtube-Client-Version",
-            HeaderValue::from_str(&self.client_config.client_version).unwrap(),
-        );
-        headers.insert("Origin", HeaderValue::from_static(base_url));
-        headers.insert(
-            "Referer",
-            HeaderValue::from_static("https://www.youtube.com/"),
-        );
-        headers
-    }
-    fn client_name(&self) -> &str {
-        "ANDROID"
-    }
-    fn client_number(&self) -> u32 {
-        3
-    }
+/// The YouTube app identity the player is asked as. Plain data, so switching apps when
+/// YouTube closes one means changing these values only.
+struct ClientProfile {
+    name: &'static str,
+    /// Sent as `X-Youtube-Client-Name`.
+    id: &'static str,
+    version: &'static str,
+    user_agent: &'static str,
+    /// Extra fields of `context.client`.
+    device: &'static [(&'static str, &'static str)],
 }
 
 /// YouTube's Apple Vision Pro app. As of Dec 2026 its player answers with plain stream
 /// URLs that need no signature solving and no PO token, and googlevideo serves every
-/// byte range of them (the Android client's get cut off after 1 MiB). Same values as
-/// yt-dlp's `visionos` client: update together when YouTube changes it.
-pub struct VisionOsClient {
-    client_config: ClientConfig,
-}
-
-impl VisionOsClient {
-    fn new() -> Self {
-        Self {
-            client_config: ClientConfig {
-                client_name: "VISIONOS".to_string(),
-                client_version: "1.02".to_string(),
-                user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15".to_string(),
-                language: "en".to_string(),
-                country: "US".to_string(),
-                extra_config: json!({
-                    "deviceMake": "Apple",
-                    "deviceModel": "RealityDevice17,1",
-                    "osName": "visionOS",
-                    "osVersion": "26.5.23O471"
-                }),
-            },
-        }
-    }
-}
-
-impl ClientStrategy for VisionOsClient {
-    fn config(&self) -> &ClientConfig {
-        &self.client_config
-    }
-    fn build_payload(&self, video_id: &str) -> Value {
-        let c = &self.client_config;
-        json!({
-            "videoId": video_id,
-            "context": {
-                "client": {
-                    "hl": c.language,
-                    "gl": c.country,
-                    "clientName": c.client_name,
-                    "clientVersion": c.client_version,
-                    "deviceMake": c.extra_config["deviceMake"],
-                    "deviceModel": c.extra_config["deviceModel"],
-                    "osName": c.extra_config["osName"],
-                    "osVersion": c.extra_config["osVersion"],
-                    "userAgent": c.user_agent,
-                }
-            },
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        })
-    }
-    fn build_headers(&self, base_url: &'static str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "User-Agent",
-            HeaderValue::from_str(&self.client_config.user_agent).unwrap(),
-        );
-        headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-        headers.insert("X-Youtube-Client-Name", HeaderValue::from_static("101"));
-        headers.insert(
-            "X-Youtube-Client-Version",
-            HeaderValue::from_str(&self.client_config.client_version).unwrap(),
-        );
-        headers.insert("Origin", HeaderValue::from_static(base_url));
-        headers
-    }
-    fn client_name(&self) -> &str {
-        "VISIONOS"
-    }
-    fn client_number(&self) -> u32 {
-        101
-    }
-    fn needs_visitor_data(&self) -> bool {
-        true
-    }
-}
+/// byte range of them. Same values as yt-dlp's `visionos` client
+/// (`yt_dlp/extractor/youtube/_base.py`): update together when YouTube changes it.
+const VISIONOS: ClientProfile = ClientProfile {
+    name: "VISIONOS",
+    id: "101",
+    version: "1.02",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    device: &[
+        ("deviceMake", "Apple"),
+        ("deviceModel", "RealityDevice17,1"),
+        ("osName", "visionOS"),
+        ("osVersion", "26.5.23O471"),
+    ],
+};
 
 pub struct YoutubeClient {
     http: Client,
-    strategy: Arc<dyn ClientStrategy>,
+    profile: &'static ClientProfile,
 }
 
 impl YoutubeClient {
-    const API_YOUTUBE_URL: &'static str = "https://www.youtube.com/youtubei/v1/player";
-    const YOUTUBE_URL: &'static str = "https://www.youtube.com";
+    const PLAYER_URL: &'static str = "https://www.youtube.com/youtubei/v1/player";
     const VISITOR_URL: &'static str =
         "https://music.youtube.com/youtubei/v1/music/get_search_suggestions";
 
-    fn new(strategy: Arc<dyn ClientStrategy>) -> Self {
-        let client = Client::builder()
+    pub fn new() -> Self {
+        let http = Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("Failed to build HTTP client");
-        YoutubeClient {
-            http: client,
-            strategy: strategy,
+        Self {
+            http,
+            profile: &VISIONOS,
         }
-    }
-    pub fn default_android() -> Self {
-        Self::new(Arc::new(AndroidClient::new()))
-    }
-    pub fn default_visionos() -> Self {
-        Self::new(Arc::new(VisionOsClient::new()))
     }
     /// The stream URLs only serve the client that asked for them: download with this.
-    pub fn user_agent(&self) -> &str {
-        &self.strategy.config().user_agent
+    pub fn user_agent(&self) -> &'static str {
+        self.profile.user_agent
     }
-    fn set_strategy(&mut self, strategy: Arc<dyn ClientStrategy>) {
-        self.strategy = strategy
-    }
-    pub async fn get_video_info(&self, video_id: &str) -> Result<VideoInfo> {
-        let mut headers = self.strategy.build_headers(Self::YOUTUBE_URL);
-        let mut payload = self.strategy.build_payload(video_id);
-        if self.strategy.needs_visitor_data() {
-            let visitor_data = self.fetch_visitor_data().await?;
-            payload["context"]["client"]["visitorData"] = json!(visitor_data);
-            if let Ok(value) = HeaderValue::from_str(&visitor_data) {
-                headers.insert("X-Goog-Visitor-Id", value);
-            }
+    fn player_payload(&self, video_id: &str, visitor_data: &str) -> Value {
+        let p = self.profile;
+        let mut client = json!({
+            "hl": "en",
+            "gl": "US",
+            "clientName": p.name,
+            "clientVersion": p.version,
+            "userAgent": p.user_agent,
+            "visitorData": visitor_data,
+        });
+        for (key, value) in p.device {
+            client[*key] = json!(value);
         }
-
+        json!({
+            "videoId": video_id,
+            "context": {"client": client},
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        })
+    }
+    /// Asks the player with a fresh visitor session, which the client needs to get an answer.
+    pub async fn get_video_info(&self, video_id: &str) -> Result<VideoInfo> {
+        let visitor_data = self.fetch_visitor_data().await?;
         let response = self
             .http
-            .post(Self::API_YOUTUBE_URL)
+            .post(Self::PLAYER_URL)
             .query(&[("prettyPrint", "false")])
-            .headers(headers)
-            .json(&payload)
+            .header("User-Agent", self.profile.user_agent)
+            .header("X-Youtube-Client-Name", self.profile.id)
+            .header("X-Youtube-Client-Version", self.profile.version)
+            .header("X-Goog-Visitor-Id", &visitor_data)
+            .header("Origin", "https://www.youtube.com")
+            .json(&self.player_payload(video_id, &visitor_data))
             .send()
             .await?;
-
         response.error_for_status_ref()?;
-        let player_response = response.json::<PlayerResponse>().await?;
-
-        self.parse_player_payload(player_response, video_id)
+        parse_player_response(response.json().await?, video_id)
     }
 
     /// An anonymous visitor session, from the cheapest YouTube Music call that hands one out.
@@ -296,66 +127,48 @@ impl YoutubeClient {
             .map(str::to_owned)
             .ok_or_else(|| YtdlError::ParseError("no visitorData from YouTube Music".into()))
     }
-
-    fn parse_player_payload(
-        &self,
-        player_response: PlayerResponse,
-        video_id: &str,
-    ) -> Result<VideoInfo> {
-        if let Some(status) = player_response.playability_status {
-            if status.status != "OK" {
-                return Err(YtdlError::PlayabilityError {
-                    status: status.status,
-                    reason: status.reason.unwrap_or_default(),
-                });
-            }
-        }
-        let details = player_response
-            .video_details
-            .ok_or_else(|| YtdlError::VideoNotFound(video_id.to_string()))?;
-        let streaming = player_response
-            .streaming_data
-            .ok_or(YtdlError::NoSuitableFormat)?;
-        let mut formats = Vec::new();
-        if let Some(regular) = streaming.formats {
-            formats.extend(regular);
-        }
-        if let Some(adaptive) = streaming.adaptive_formats {
-            formats.extend(adaptive);
-        }
-        Ok(VideoInfo {
-            video_id: details.video_id,
-            title: details.title,
-            author: details.author,
-            length_seconds: details.length_seconds.parse::<u32>().unwrap_or(0),
-            formats: formats,
-        })
-    }
-    pub fn extract_video_id(url: &str) -> Option<String> {
-        let patterns = [
-            (r"youtube\.com/watch\?.*v=([a-zA-Z0-9_-]{11})", 1),
-            (r"youtu\.be/([a-zA-Z0-9_-]{11})", 1),
-            (r"youtube\.com/embed/([a-zA-Z0-9_-]{11})", 1),
-            (r"youtube\.com/v/([a-zA-Z0-9_-]{11})", 1),
-            (r"youtube\.com/shorts/([a-zA-Z0-9_-]{11})", 1),
-        ];
-
-        for (pattern, group) in patterns {
-            if let Ok(re) = regex_lite::Regex::new(pattern) {
-                if let Some(caps) = re.captures(url) {
-                    if let Some(m) = caps.get(group) {
-                        return Some(m.as_str().to_string());
-                    }
-                }
-            }
-        }
-        None
-    }
 }
 
-#[derive(Deserialize, Debug)]
+fn parse_player_response(response: PlayerResponse, video_id: &str) -> Result<VideoInfo> {
+    if let Some(status) = response.playability_status
+        && status.status != "OK"
+    {
+        return Err(YtdlError::PlayabilityError {
+            status: status.status,
+            reason: status.reason.unwrap_or_default(),
+        });
+    }
+    let details = response
+        .video_details
+        .ok_or_else(|| YtdlError::VideoNotFound(video_id.to_string()))?;
+    let streaming = response.streaming_data.ok_or(YtdlError::NoSuitableFormat)?;
+    let formats = streaming
+        .formats
+        .into_iter()
+        .chain(streaming.adaptive_formats)
+        .flatten()
+        .collect();
+    Ok(VideoInfo {
+        title: details.title,
+        author: details.author,
+        length_seconds: details.length_seconds.parse().unwrap_or(0),
+        formats,
+    })
+}
+
+/// The 11-character video id of a YouTube or YouTube Music link.
+pub fn extract_video_id(url: &str) -> Option<String> {
+    static RE: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(
+            r"(?:youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/)|youtu\.be/)([a-zA-Z0-9_-]{11})",
+        )
+        .unwrap()
+    });
+    Some(RE.captures(url)?.get(1)?.as_str().to_string())
+}
+
+#[derive(Debug)]
 pub struct VideoInfo {
-    pub video_id: String,
     pub title: String,
     pub author: String,
     pub length_seconds: u32,
@@ -379,7 +192,6 @@ struct PlayabilityStatus {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct VideoDetails {
-    video_id: String,
     author: String,
     length_seconds: String,
     title: String,
@@ -390,22 +202,15 @@ struct VideoDetails {
 struct StreamingData {
     formats: Option<Vec<FormatResponse>>,
     adaptive_formats: Option<Vec<FormatResponse>>,
-    expires_in_seconds: String,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatResponse {
-    itag: Option<u32>,
     pub url: Option<String>,
-    approx_duration_ms: Option<String>,
-    audio_channels: Option<u8>,
-    audio_quality: Option<String>,
-    audio_sample_rate: Option<String>,
     average_bitrate: Option<u32>,
     bitrate: Option<u32>,
-    pub mime_type: Option<String>,
-    quality: Option<String>,
+    mime_type: Option<String>,
     content_length: Option<String>,
 }
 
@@ -449,23 +254,11 @@ pub enum YtdlError {
     #[error("Video not found: {0}")]
     VideoNotFound(String),
 
-    #[error("Format not available: itag={0}")]
-    FormatNotAvailable(u32),
-
     #[error("No suitable format found")]
     NoSuitableFormat,
 
     #[error("Playability error: {status} - {reason}")]
     PlayabilityError { status: String, reason: String },
-
-    #[error("Signature decryption required (not implemented)")]
-    SignatureRequired,
-
-    #[error("Rate limited by YouTube")]
-    RateLimited,
-
-    #[error("Invalid video ID: {0}")]
-    InvalidVideoId(String),
 
     #[error("Download failed: {0}")]
     DownloadFailed(String),
@@ -490,5 +283,29 @@ impl YtdlError {
             Self::Request(e) => e.without_url().to_string(),
             e => e.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_video_id;
+
+    #[test]
+    fn video_id_from_links() {
+        for url in [
+            "https://www.youtube.com/watch?v=BSTsnWoslP4",
+            "https://music.youtube.com/watch?v=BSTsnWoslP4&list=RDAMVM",
+            "https://www.youtube.com/watch?list=PL1&v=BSTsnWoslP4",
+            "https://youtu.be/BSTsnWoslP4?si=x",
+            "https://www.youtube.com/embed/BSTsnWoslP4",
+            "https://www.youtube.com/shorts/BSTsnWoslP4",
+        ] {
+            assert_eq!(
+                extract_video_id(url).as_deref(),
+                Some("BSTsnWoslP4"),
+                "{url}"
+            );
+        }
+        assert_eq!(extract_video_id("bohemian rhapsody"), None);
     }
 }

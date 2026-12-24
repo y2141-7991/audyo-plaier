@@ -8,7 +8,7 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-use crate::lyrics::{Lyrics, active_index};
+use crate::lyrics::{LyricLine, Lyrics, active_index};
 
 pub struct LyricsView<'a> {
     pub lyrics: &'a Lyrics,
@@ -41,12 +41,7 @@ impl Widget for LyricsView<'_> {
 }
 
 /// Keeps the current line in the vertical centre, dimming lines further away.
-fn render_synced(
-    lines: &[crate::lyrics::LyricLine],
-    position: Duration,
-    area: Rect,
-    buf: &mut Buffer,
-) {
+fn render_synced(lines: &[LyricLine], position: Duration, area: Rect, buf: &mut Buffer) {
     let active = active_index(lines, position);
     // Before the first line, centre on it without highlighting.
     let anchor = active.unwrap_or(0) as isize;

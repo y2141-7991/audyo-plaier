@@ -7,10 +7,9 @@ use crate::app::LoopMode;
 
 pub struct AudioService {
     _stream: OutputStream,
-    _stream_handle: OutputStreamHandle,
+    stream_handle: OutputStreamHandle,
     sink: Sink,
     pub audio_event: AudioEvent,
-    speed: f32,
     pub length: usize,
     pub current_audio: Option<String>,
     pub current_playlist_index: usize,
@@ -18,7 +17,6 @@ pub struct AudioService {
     muted: bool,
     pub playlist: Vec<String>,
     pub loop_mode: LoopMode,
-    pub waveform: WaveFormData,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,17 +28,16 @@ pub enum AudioEvent {
 
 impl AudioService {
     pub fn new() -> Self {
-        let (_stream, _stream_handle) =
+        let (_stream, stream_handle) =
             OutputStream::try_default().expect("Can not init OutputStream");
-        let sink = Sink::try_new(&_stream_handle).expect("Can not init Sink and PlayError");
+        let sink = Sink::try_new(&stream_handle).expect("Can not init Sink and PlayError");
         sink.pause();
         let cur_vol = sink.volume();
         Self {
             _stream,
-            _stream_handle,
+            stream_handle,
             sink,
             audio_event: AudioEvent::default(),
-            speed: 1.0,
             length: 1,
             current_audio: None,
             current_volume: cur_vol,
@@ -48,18 +45,12 @@ impl AudioService {
             current_playlist_index: 0,
             playlist: Vec::new(),
             loop_mode: LoopMode::Single,
-            waveform: WaveFormData {
-                samples: Vec::new(),
-                sample_rate: 0,
-                durations: 0,
-            },
         }
     }
-    /// Fresh sink that carries over the user's volume, mute and speed settings.
+    /// Fresh sink that carries over the user's volume and mute settings.
     fn new_sink(&self) -> Sink {
-        let sink = Sink::try_new(&self._stream_handle).expect("Can not init Sink and PlayError");
+        let sink = Sink::try_new(&self.stream_handle).expect("Can not init Sink and PlayError");
         sink.set_volume(if self.muted { 0.0 } else { self.current_volume });
-        sink.set_speed(self.speed);
         sink
     }
     pub fn play(&mut self) {
@@ -73,11 +64,7 @@ impl AudioService {
         let Ok(source) = Decoder::new(buf_reader) else {
             return;
         };
-        self.length = if let Some(d) = source.total_duration() {
-            d.as_secs() as usize
-        } else {
-            0
-        };
+        self.length = source.total_duration().map_or(0, |d| d.as_secs() as usize);
         self.sink.append(source);
     }
     pub fn single_mode(&mut self) {
@@ -85,95 +72,57 @@ impl AudioService {
             return;
         }
         let f = self.playlist[self.current_playlist_index].clone();
-        if let Some(cur) = &self.current_audio {
-            if f != *cur {
-                self.stop();
-                self.sink = self.new_sink();
-                self.current_audio = Some(f.clone());
-                self.audio_event = AudioEvent::Play;
-                self.append_source_to_sink_from_file(f);
-            } else {
-                if self.sink.len() < 1 {
+        match &self.current_audio {
+            Some(cur) if *cur != f => self.switch_to(f),
+            Some(_) => {
+                if self.sink.empty() {
                     self.append_source_to_sink_from_file(f);
                 }
             }
-        } else {
-            self.current_audio = Some(f.clone());
-            self.append_source_to_sink_from_file(f);
+            None => {
+                self.current_audio = Some(f.clone());
+                self.append_source_to_sink_from_file(f);
+            }
         }
+    }
+    /// Plays `f` on a fresh sink, replacing whatever was playing.
+    fn switch_to(&mut self, f: String) {
+        self.sink.stop();
+        self.sink = self.new_sink();
+        self.current_audio = Some(f.clone());
+        self.audio_event = AudioEvent::Play;
+        self.append_source_to_sink_from_file(f);
     }
     pub fn playlist_mode(&mut self) -> Option<usize> {
         if self.playlist.is_empty() {
             return None;
         }
-        if self.sink.len() < 1 {
+        if self.sink.empty() {
             self.change_track_index();
             let f = self.playlist[self.current_playlist_index].clone();
             self.current_audio = Some(f.clone());
             self.append_source_to_sink_from_file(f);
             return Some(self.current_playlist_index);
-        } else if self.sink.len() >= 1 {
-            let f = self.playlist[self.current_playlist_index].clone();
-            if let Some(cur) = &self.current_audio {
-                if f != *cur {
-                    self.stop();
-                    self.sink = self.new_sink();
-                    self.current_audio = Some(f.clone());
-                    self.audio_event = AudioEvent::Play;
-                    self.append_source_to_sink_from_file(f);
-                }
-            }
         }
-        return None;
+        let f = self.playlist[self.current_playlist_index].clone();
+        if self.current_audio.as_ref().is_some_and(|cur| *cur != f) {
+            self.switch_to(f);
+        }
+        None
     }
     fn change_track_index(&mut self) {
-        if self.loop_mode == LoopMode::Playlist {
-            if self.current_playlist_index == self.playlist.len() - 1 {
-                self.current_playlist_index = 0;
-            } else {
-                self.current_playlist_index += 1;
-            }
-        } else if self.loop_mode == LoopMode::Shuffle {
-            loop {
-                let new_idx = rand::rng().random_range(0..self.playlist.len());
-                if new_idx != self.current_playlist_index {
-                    self.current_playlist_index = new_idx;
-                    break;
-                }
-            }
-        }
-    }
-    fn stop(&mut self) {
-        self.sink.stop();
+        let len = self.playlist.len();
+        let current = self.current_playlist_index;
+        self.current_playlist_index = match self.loop_mode {
+            LoopMode::Single => current,
+            LoopMode::Playlist => (current + 1) % len,
+            // Any track but the current one.
+            LoopMode::Shuffle if len > 1 => (current + rand::rng().random_range(1..len)) % len,
+            LoopMode::Shuffle => 0,
+        };
     }
     pub fn pause(&mut self) {
         self.sink.pause();
-    }
-    pub fn speed_up(&mut self) {
-        self.speed += 0.25;
-        self.sink.set_speed(self.speed);
-    }
-    pub fn speed_down(&mut self) {
-        self.speed -= 0.25;
-        self.sink.set_speed(self.speed);
-    }
-    pub fn seek_forward(&mut self) {
-        let mut current = self.sink.get_pos();
-        if self.length > 5 && (current.as_secs() as usize) >= (self.length - 5) {
-            current = Duration::from_secs(self.length as u64);
-        } else {
-            current += Duration::from_secs(5);
-        }
-        let _ = self.sink.try_seek(current);
-    }
-    pub fn seek_backward(&mut self) {
-        let mut current = self.sink.get_pos();
-        if current.as_secs() < 5 {
-            current = Duration::from_secs(0)
-        } else {
-            current -= Duration::from_secs(5);
-        }
-        let _ = self.sink.try_seek(current);
     }
     pub fn mute(&mut self) {
         self.muted = true;
@@ -204,32 +153,5 @@ impl AudioService {
     /// Exact playback position, for syncing lyrics.
     pub fn position(&self) -> Duration {
         self.sink.get_pos()
-    }
-}
-
-struct WaveFormData {
-    samples: Vec<f32>,
-    sample_rate: usize,
-    durations: usize,
-}
-impl WaveFormData {
-    fn from_file(path: String) -> Self {
-        let file = File::open(path).expect("Can not file this file");
-        let source = Decoder::new(file).expect("Decoder Error");
-        let sample_rate = source.sample_rate() as usize;
-        let channels = source.channels() as usize;
-
-        let samples: Vec<f32> = source
-            .map(|s| (s as f32 / i16::MAX as f32).abs())
-            .collect::<Vec<f32>>()
-            .chunks(channels)
-            .map(|ch| ch.iter().sum::<f32>() / channels as f32)
-            .collect();
-        let durations = samples.len() / sample_rate;
-        Self {
-            samples,
-            sample_rate,
-            durations,
-        }
     }
 }

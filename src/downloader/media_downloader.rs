@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::downloader::client::{FormatResponse, Result, YtdlError};
+use crate::downloader::client::{Result, YtdlError};
 use futures_util::StreamExt;
 use reqwest::{
     Client, StatusCode,
@@ -9,51 +9,13 @@ use reqwest::{
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
-#[derive(Debug, Clone)]
-struct DownloaderConfig {
-    /// Bytes per range request. googlevideo refuses a whole adaptive stream in one GET.
-    chunked_size: usize,
-    user_agent: String,
-    max_retries: u32,
-}
-
-impl Default for DownloaderConfig {
-    fn default() -> Self {
-        DownloaderConfig {
-            chunked_size: 1 << 20,
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
-            max_retries: 3,
-        }
-    }
-}
-
-struct DownloadBuilder {
-    download_config: DownloaderConfig,
-}
-
-impl DownloadBuilder {
-    fn new() -> Self {
-        DownloadBuilder {
-            download_config: DownloaderConfig::default(),
-        }
-    }
-    fn chunk_size(mut self, chunk_size: usize) -> Self {
-        self.download_config.chunked_size = chunk_size;
-        self
-    }
-    fn max_retries(mut self, max_retries: u32) -> Self {
-        self.download_config.max_retries = max_retries;
-        self
-    }
-    fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
-        self.download_config.user_agent = user_agent.into();
-        self
-    }
-}
+/// Bytes per range request. googlevideo refuses a whole adaptive stream in one GET.
+const CHUNK_SIZE: u64 = 1 << 20;
+/// Tries per range before giving up.
+const MAX_RETRIES: u32 = 3;
 
 pub struct Downloader {
     client: Client,
-    download_config: DownloaderConfig,
 }
 
 impl Downloader {
@@ -63,41 +25,36 @@ impl Downloader {
             .timeout(std::time::Duration::from_secs(600))
             .build()
             .expect("Failed to build HTTP client");
-        let download_config = DownloaderConfig::default();
-        Downloader {
-            client,
-            download_config,
-        }
+        Self { client }
     }
-    /// `user_agent` must be the one the player was asked with: the stream URL is bound to it.
+    /// Saves `url` to `output_path`; a partial file is removed on failure. `user_agent`
+    /// must be the one the player was asked with: the stream URL is bound to it.
     pub async fn download(
         &self,
-        format_response: &FormatResponse,
+        url: &str,
+        size: Option<u64>,
         output_path: &Path,
         user_agent: &str,
-    ) -> Result<PathBuf> {
-        let url = format_response
-            .url
-            .as_ref()
-            .ok_or(YtdlError::FormatNotAvailable(18))?;
+    ) -> Result<()> {
         if let Some(parent) = output_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let mut headers = HeaderMap::new();
-        let user_agent = HeaderValue::from_str(user_agent)
-            .unwrap_or_else(|_| HeaderValue::from_str(&self.download_config.user_agent).unwrap());
-        headers.insert(USER_AGENT, user_agent);
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(user_agent)
+                .map_err(|e| YtdlError::DownloadFailed(e.to_string()))?,
+        );
         headers.insert(REFERER, HeaderValue::from_static("https://www.youtube.com"));
 
-        let result = match format_response.content_length() {
+        let result = match size {
             Some(total) => self.download_ranges(url, headers, total, output_path).await,
             None => self.download_whole(url, headers, output_path).await,
         };
         if result.is_err() {
             let _ = tokio::fs::remove_file(output_path).await;
         }
-        result?;
-        Ok(output_path.to_path_buf())
+        result
     }
 
     async fn download_whole(
@@ -108,10 +65,16 @@ impl Downloader {
     ) -> Result<()> {
         let response = self.client.get(url).headers(headers).send().await?;
         response.error_for_status_ref()?;
-        Self::write_response_to_file(response, output_path).await
+        let mut file = File::create(output_path).await?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk?).await?;
+        }
+        file.flush().await?;
+        Ok(())
     }
 
-    /// Fetches the stream in `chunked_size` ranges, each tried up to `max_retries` times.
+    /// Fetches the stream in `CHUNK_SIZE` ranges, each tried up to `MAX_RETRIES` times.
     async fn download_ranges(
         &self,
         url: &str,
@@ -120,10 +83,9 @@ impl Downloader {
         output_path: &Path,
     ) -> Result<()> {
         let mut file = File::create(output_path).await?;
-        let chunk = self.download_config.chunked_size as u64;
         let mut start = 0;
         while start < total {
-            let end = (start + chunk).min(total) - 1;
+            let end = (start + CHUNK_SIZE).min(total) - 1;
             let ranged = format!("{url}&range={start}-{end}");
             let mut attempt = 0;
             let bytes = loop {
@@ -137,15 +99,14 @@ impl Downloader {
                 match sent.and_then(|r| r.error_for_status()) {
                     Ok(response) => match response.bytes().await {
                         Ok(bytes) => break bytes,
-                        Err(e) if attempt >= self.download_config.max_retries => {
+                        Err(e) if attempt >= MAX_RETRIES => {
                             return Err(e.into());
                         }
                         Err(_) => {}
                     },
                     // A refused URL stays refused: the caller asks for a new one.
                     Err(e)
-                        if attempt >= self.download_config.max_retries
-                            || e.status() == Some(StatusCode::FORBIDDEN) =>
+                        if attempt >= MAX_RETRIES || e.status() == Some(StatusCode::FORBIDDEN) =>
                     {
                         return Err(e.into());
                     }
@@ -160,18 +121,6 @@ impl Downloader {
             }
             file.write_all(&bytes).await?;
             start = end + 1;
-        }
-        file.flush().await?;
-        Ok(())
-    }
-
-    async fn write_response_to_file(response: reqwest::Response, output_path: &Path) -> Result<()> {
-        let mut file = File::create(output_path).await?;
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            file.write_all(&chunk).await?;
         }
         file.flush().await?;
         Ok(())

@@ -1,17 +1,15 @@
-// donut.rs
+use std::f32::consts::TAU;
 
 use ratatui::{prelude::*, widgets::Widget};
 
+/// Spinning ASCII torus shown while no lyrics are displayed.
+#[derive(Default)]
 pub struct Donut {
     a: f32,
     b: f32,
 }
 
 impl Donut {
-    pub fn new() -> Self {
-        Self { a: 0.0, b: 0.0 }
-    }
-
     pub fn tick(&mut self) {
         self.a += 0.28;
         self.b += 0.12;
@@ -30,9 +28,9 @@ impl Donut {
         let luminance = " .:-=+*#%@";
 
         let mut j = 0.0f32;
-        while j < 6.28 {
+        while j < TAU {
             let mut i = 0.0f32;
-            while i < 6.28 {
+            while i < TAU {
                 let c = i.sin();
                 let d = j.cos();
                 let e = self.a.sin();
@@ -98,7 +96,7 @@ impl Widget for &Donut {
                         _ => Color::White,
                     };
 
-                    buf.get_mut(area.x + x as u16, area.y + y as u16)
+                    buf[(area.x + x as u16, area.y + y as u16)]
                         .set_char(ch)
                         .set_fg(color);
                 }

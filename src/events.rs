@@ -1,24 +1,34 @@
-use std::{thread, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
-use tokio::runtime::Runtime;
 
 use crate::{
     Focus,
-    app::{App, SearchStage, SignalMessage, ToastKind, Volume},
+    app::{App, BUTTON_COUNT, SearchStage, SignalMessage, ToastKind, Volume},
     audyo::service::AudioEvent,
-    downloader::{client::Result, facade::YoutubeFacade, music_search::search_songs},
+    downloader::{
+        client::{Result, extract_video_id},
+        music_search::search_songs,
+    },
 };
 
-impl App<'_> {
+// Positions in the control row, matching `render_button`.
+const BUTTON_MUTE: usize = 0;
+const BUTTON_VOLUME: usize = 1;
+const BUTTON_PREV: usize = 2;
+const BUTTON_PLAY: usize = 3;
+const BUTTON_NEXT: usize = 4;
+const BUTTON_LOOP: usize = 5;
+
+impl App {
     pub async fn handle_event(&mut self) -> Result<()> {
         self.poll_msg();
 
         if self.volume != Volume::Normal
             && self.last_toggle_volume.elapsed() > Duration::from_millis(120)
         {
-            self.volume = self.volume.normal();
+            self.volume = Volume::Normal;
         }
         if !event::poll(self.tick_rate)? {
             return Ok(());
@@ -36,122 +46,93 @@ impl App<'_> {
             }
             return Ok(());
         }
-        match event {
-            CEvent::Key(key_event) => match key_event.code {
-                KeyCode::Char('q') => self.should_quit = true,
-                KeyCode::Tab => {
-                    self.focus = if self.focus == Focus::Buttons {
-                        Focus::FolderList
-                    } else {
-                        Focus::Buttons
-                    }
-                }
-                KeyCode::Char('/') | KeyCode::F(1) => {
-                    if !self.show_help {
-                        self.show_help = true
-                    } else {
-                        self.show_help = false
-                    }
-                }
-                KeyCode::Char('s') => self.focus = Focus::Popup,
-                KeyCode::Char('L') => self.show_lyrics = !self.show_lyrics,
-                KeyCode::Char('r') => {
-                    self.load_folder();
-                }
-
-                KeyCode::Char('j') | KeyCode::Down => {
-                    if self.focus == Focus::FolderList {
-                        self.next_folder();
-                    }
-                    if self.focus == Focus::Buttons {
-                        match self.button_index {
-                            1 => {
-                                self.toggle_decrease_vol();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    if self.focus == Focus::FolderList {
-                        self.prev_folder();
-                    }
-                    if self.focus == Focus::Buttons {
-                        match self.button_index {
-                            1 => {
-                                self.toggle_increase_vol();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                KeyCode::Char('h') | KeyCode::Left => {
-                    if self.focus == Focus::Buttons {
-                        self.prev_button();
-                    }
-                }
-                KeyCode::Char('l') | KeyCode::Right => {
-                    if self.focus == Focus::Buttons {
-                        self.next_button();
-                    }
-                }
-                KeyCode::Char(' ') => {
-                    if self.focus == Focus::Buttons {
-                        if let Some(i) = self.folder_state.selected() {
-                            match self.button_index {
-                                3 => {
-                                    match self.audio_service.audio_event {
-                                        AudioEvent::Pause => {
-                                            self.audio_service.audio_event = AudioEvent::Play;
-                                            self.audio_service.play();
-                                        }
-                                        AudioEvent::Play => {
-                                            self.audio_service.audio_event = AudioEvent::Pause;
-                                            self.audio_service.pause();
-                                        }
-                                    }
-                                    self.audio_service.current_playlist_index = i;
-                                }
-                                4 => {
-                                    let next_audio = if i == self.audio_folder.files.len() - 1 {
-                                        0
-                                    } else {
-                                        i + 1
-                                    };
-                                    self.audio_service.current_playlist_index = next_audio;
-                                    self.audio_service.audio_event = AudioEvent::Play;
-                                    self.audio_service.play();
-                                    self.folder_state.select(Some(next_audio));
-                                }
-                                2 => {
-                                    let prev_audio = if i == 0 {
-                                        self.audio_folder.files.len() - 1
-                                    } else {
-                                        i - 1
-                                    };
-                                    self.audio_service.current_playlist_index = prev_audio;
-                                    self.audio_service.audio_event = AudioEvent::Play;
-                                    self.audio_service.play();
-                                    self.folder_state.select(Some(prev_audio));
-                                }
-                                0 => self.toggle_mute(),
-                                5 => self.toggle_mode(),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
+        if let CEvent::Key(key) = event {
+            self.handle_key(key);
         }
-
         Ok(())
     }
 }
 
-impl App<'_> {
+impl App {
+    fn handle_key(&mut self, key: KeyEvent) {
+        let on_buttons = self.focus == Focus::Buttons;
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Tab => {
+                self.focus = if on_buttons {
+                    Focus::FolderList
+                } else {
+                    Focus::Buttons
+                }
+            }
+            KeyCode::Char('/') | KeyCode::F(1) => self.show_help = !self.show_help,
+            KeyCode::Char('s') => self.focus = Focus::Popup,
+            KeyCode::Char('L') => self.show_lyrics = !self.show_lyrics,
+            KeyCode::Char('r') => self.load_folder(),
+            KeyCode::Char('j') | KeyCode::Down if on_buttons => {
+                if self.button_index == BUTTON_VOLUME {
+                    self.toggle_decrease_vol();
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up if on_buttons => {
+                if self.button_index == BUTTON_VOLUME {
+                    self.toggle_increase_vol();
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Char('h') | KeyCode::Left if on_buttons => self.move_button(-1),
+            KeyCode::Char('l') | KeyCode::Right if on_buttons => self.move_button(1),
+            KeyCode::Char(' ') if on_buttons => self.press_button(),
+            _ => {}
+        }
+    }
+
+    fn press_button(&mut self) {
+        let Some(i) = self.folder_state.selected() else {
+            return;
+        };
+        match self.button_index {
+            BUTTON_MUTE => self.toggle_mute(),
+            BUTTON_PREV => self.play_track(i, -1),
+            BUTTON_PLAY => {
+                if self.audio_service.audio_event == AudioEvent::Play {
+                    self.audio_service.audio_event = AudioEvent::Pause;
+                    self.audio_service.pause();
+                } else {
+                    self.audio_service.audio_event = AudioEvent::Play;
+                    self.audio_service.play();
+                }
+                self.audio_service.current_playlist_index = i;
+            }
+            BUTTON_NEXT => self.play_track(i, 1),
+            BUTTON_LOOP => self.toggle_mode(),
+            _ => {}
+        }
+    }
+
+    /// Plays the track `delta` places from `from` in the queue, wrapping around.
+    fn play_track(&mut self, from: usize, delta: isize) {
+        let len = self.audio_folder.files.len();
+        if len == 0 {
+            return;
+        }
+        let index = (from as isize + delta).rem_euclid(len as isize) as usize;
+        self.audio_service.current_playlist_index = index;
+        self.audio_service.audio_event = AudioEvent::Play;
+        self.audio_service.play();
+        self.folder_state.select(Some(index));
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        step(&mut self.folder_state, self.audio_folder.files.len(), delta);
+    }
+
+    fn move_button(&mut self, delta: isize) {
+        self.button_index =
+            (self.button_index as isize + delta).rem_euclid(BUTTON_COUNT as isize) as usize;
+    }
+
     fn handle_popup_key(&mut self, key: KeyEvent) {
         let mut download = None;
         match &mut self.search {
@@ -196,7 +177,7 @@ impl App<'_> {
         if input.is_empty() {
             return;
         }
-        if let Some(video_id) = self.ytb_facade.extract_video_id_from_url(&input) {
+        if let Some(video_id) = extract_video_id(&input) {
             self.close_popup();
             self.spawn_task_download(video_id.clone(), video_id);
             return;
@@ -223,19 +204,16 @@ impl App<'_> {
     fn spawn_task_download(&mut self, video_id: String, title: String) {
         self.notify(ToastKind::Info, format!("Downloading \"{title}\"…"));
         let tx = self.tx.clone();
-        thread::spawn(move || {
-            let rt = Runtime::new().unwrap();
-            rt.block_on(async move {
-                let ytb_facade = YoutubeFacade::new();
-                let msg = match ytb_facade.download_audio(&video_id).await {
-                    Ok(()) => SignalMessage::Downloaded(title),
-                    Err(e) => SignalMessage::DownloadFailed {
-                        title,
-                        error: e.short(),
-                    },
-                };
-                let _ = tx.send(msg);
-            });
+        let facade = Arc::clone(&self.ytb_facade);
+        tokio::spawn(async move {
+            let msg = match facade.download_audio(&video_id).await {
+                Ok(()) => SignalMessage::Downloaded(title),
+                Err(e) => SignalMessage::DownloadFailed {
+                    title,
+                    error: e.short(),
+                },
+            };
+            let _ = tx.send(msg);
         });
     }
 }
