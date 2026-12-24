@@ -15,6 +15,7 @@ pub struct AudioService {
     pub current_audio: Option<String>,
     pub current_playlist_index: usize,
     pub current_volume: f32,
+    muted: bool,
     pub playlist: Vec<String>,
     pub loop_mode: LoopMode,
     pub waveform: WaveFormData,
@@ -43,6 +44,7 @@ impl AudioService {
             length: 1,
             current_audio: None,
             current_volume: cur_vol,
+            muted: false,
             current_playlist_index: 0,
             playlist: Vec::new(),
             loop_mode: LoopMode::Single,
@@ -52,6 +54,13 @@ impl AudioService {
                 durations: 0,
             },
         }
+    }
+    /// Fresh sink that carries over the user's volume, mute and speed settings.
+    fn new_sink(&self) -> Sink {
+        let sink = Sink::try_new(&self._stream_handle).expect("Can not init Sink and PlayError");
+        sink.set_volume(if self.muted { 0.0 } else { self.current_volume });
+        sink.set_speed(self.speed);
+        sink
     }
     pub fn play(&mut self) {
         self.sink.play();
@@ -79,8 +88,7 @@ impl AudioService {
         if let Some(cur) = &self.current_audio {
             if f != *cur {
                 self.stop();
-                self.sink =
-                    Sink::try_new(&self._stream_handle).expect("Can not init Sink and PlayError");
+                self.sink = self.new_sink();
                 self.current_audio = Some(f.clone());
                 self.audio_event = AudioEvent::Play;
                 self.append_source_to_sink_from_file(f);
@@ -109,8 +117,7 @@ impl AudioService {
             if let Some(cur) = &self.current_audio {
                 if f != *cur {
                     self.stop();
-                    self.sink = Sink::try_new(&self._stream_handle)
-                        .expect("Can not init Sink and PlayError");
+                    self.sink = self.new_sink();
                     self.current_audio = Some(f.clone());
                     self.audio_event = AudioEvent::Play;
                     self.append_source_to_sink_from_file(f);
@@ -169,21 +176,34 @@ impl AudioService {
         let _ = self.sink.try_seek(current);
     }
     pub fn mute(&mut self) {
+        self.muted = true;
         self.sink.set_volume(0.0);
     }
     pub fn unmute(&mut self) {
+        self.muted = false;
         self.sink.set_volume(self.current_volume);
     }
     pub fn increase_vol(&mut self) {
         self.current_volume = (self.current_volume + 0.1).min(1.0);
-        self.sink.set_volume(self.current_volume);
+        if !self.muted {
+            self.sink.set_volume(self.current_volume);
+        }
     }
     pub fn decrease_vol(&mut self) {
         self.current_volume = (self.current_volume - 0.1).max(0.0);
-        self.sink.set_volume(self.current_volume);
+        if !self.muted {
+            self.sink.set_volume(self.current_volume);
+        }
     }
     pub fn get_current_position(&self) -> Duration {
+        if self.length == 0 {
+            return Duration::from_secs(self.sink.get_pos().as_secs());
+        }
         Duration::from_secs(self.sink.get_pos().as_secs() % (self.length as u64))
+    }
+    /// Exact playback position, for syncing lyrics.
+    pub fn position(&self) -> Duration {
+        self.sink.get_pos()
     }
 }
 

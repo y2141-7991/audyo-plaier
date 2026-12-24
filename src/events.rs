@@ -1,13 +1,14 @@
 use std::{thread, time::Duration};
 
-use crossterm::event::{self, Event as CEvent, KeyCode};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::ListState;
 use tokio::runtime::Runtime;
 
 use crate::{
     Focus,
-    app::{App, SignalMessage, Volume},
+    app::{App, SearchStage, SignalMessage, ToastKind, Volume},
     audyo::service::AudioEvent,
-    downloader::{client::Result, facade::YoutubeFacade},
+    downloader::{client::Result, facade::YoutubeFacade, music_search::search_songs},
 };
 
 impl App<'_> {
@@ -24,6 +25,17 @@ impl App<'_> {
         }
 
         let event = event::read()?;
+        // The search popup takes every key, so typing can't trigger shortcuts.
+        if self.focus == Focus::Popup {
+            match event {
+                CEvent::Key(key) => self.handle_popup_key(key),
+                CEvent::Paste(pasted) if matches!(self.search, SearchStage::Input) => {
+                    self.text.insert_str(pasted.trim());
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         match event {
             CEvent::Key(key_event) => match key_event.code {
                 KeyCode::Char('q') => self.should_quit = true,
@@ -41,24 +53,8 @@ impl App<'_> {
                         self.show_help = false
                     }
                 }
-                KeyCode::Char('s') => {
-                    if self.focus == Focus::Popup {
-                        self.focus = Focus::FolderList;
-                        self.text.clear();
-                    } else {
-                        self.focus = Focus::Popup
-                    }
-                }
-                KeyCode::Enter if self.focus == Focus::Popup => {
-                    self.focus = Focus::FolderList;
-                    let video_id = self
-                        .ytb_facade
-                        .extract_video_id_from_url(&self.text.content);
-                    if let Some(video_id) = video_id {
-                        self.spawn_task_download(video_id);
-                    }
-                    self.text.clear();
-                }
+                KeyCode::Char('s') => self.focus = Focus::Popup,
+                KeyCode::Char('L') => self.show_lyrics = !self.show_lyrics,
                 KeyCode::Char('r') => {
                     self.load_folder();
                 }
@@ -148,10 +144,6 @@ impl App<'_> {
                 }
                 _ => {}
             },
-            CEvent::Paste(pasted) if self.focus == Focus::Popup => {
-                self.text.content.push_str(&pasted);
-            }
-
             _ => {}
         }
 
@@ -160,19 +152,99 @@ impl App<'_> {
 }
 
 impl App<'_> {
-    fn spawn_task_download(&mut self, video_id: String) {
+    fn handle_popup_key(&mut self, key: KeyEvent) {
+        let mut download = None;
+        match &mut self.search {
+            SearchStage::Input => match key.code {
+                KeyCode::Esc => self.close_popup(),
+                KeyCode::Enter => self.submit_search(),
+                KeyCode::Backspace => self.text.delete_back(),
+                KeyCode::Delete => self.text.delete_forward(),
+                KeyCode::Left => self.text.move_left(),
+                KeyCode::Right => self.text.move_right(),
+                KeyCode::Home => self.text.move_start(),
+                KeyCode::End => self.text.move_end(),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.text.insert(c)
+                }
+                _ => {}
+            },
+            SearchStage::Searching { .. } => {
+                if key.code == KeyCode::Esc {
+                    self.search = SearchStage::Input;
+                }
+            }
+            SearchStage::Results { songs, state } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => step(state, songs.len(), 1),
+                KeyCode::Char('k') | KeyCode::Up => step(state, songs.len(), -1),
+                KeyCode::Esc => self.search = SearchStage::Input,
+                KeyCode::Enter => {
+                    download = state.selected().and_then(|i| songs.get(i)).cloned();
+                }
+                _ => {}
+            },
+        }
+        if let Some(song) = download {
+            self.close_popup();
+            self.spawn_task_download(song.video_id, song.title);
+        }
+    }
+
+    /// A YouTube link downloads right away; anything else searches YouTube Music songs.
+    fn submit_search(&mut self) {
+        let input = self.text.value().trim().to_string();
+        if input.is_empty() {
+            return;
+        }
+        if let Some(video_id) = self.ytb_facade.extract_video_id_from_url(&input) {
+            self.close_popup();
+            self.spawn_task_download(video_id.clone(), video_id);
+            return;
+        }
+        self.search = SearchStage::Searching {
+            query: input.clone(),
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = search_songs(&input).await.map_err(|e| e.short());
+            let _ = tx.send(SignalMessage::SearchResults {
+                query: input,
+                result,
+            });
+        });
+    }
+
+    fn close_popup(&mut self) {
+        self.focus = Focus::FolderList;
+        self.search = SearchStage::Input;
+        self.text.clear();
+    }
+
+    fn spawn_task_download(&mut self, video_id: String, title: String) {
+        self.notify(ToastKind::Info, format!("Downloading \"{title}\"…"));
         let tx = self.tx.clone();
         thread::spawn(move || {
             let rt = Runtime::new().unwrap();
             rt.block_on(async move {
                 let ytb_facade = YoutubeFacade::new();
-                match ytb_facade.download_audio(&video_id).await {
-                    Ok(()) => {
-                        let _ = tx.send(SignalMessage::Downloaded);
-                    }
-                    Err(_) => {}
-                }
+                let msg = match ytb_facade.download_audio(&video_id).await {
+                    Ok(()) => SignalMessage::Downloaded(title),
+                    Err(e) => SignalMessage::DownloadFailed {
+                        title,
+                        error: e.short(),
+                    },
+                };
+                let _ = tx.send(msg);
             });
         });
     }
+}
+
+/// Moves the selection by `delta`, wrapping around like the queue does.
+fn step(state: &mut ListState, len: usize, delta: isize) {
+    if len == 0 {
+        return;
+    }
+    let current = state.selected().unwrap_or(0) as isize;
+    state.select(Some((current + delta).rem_euclid(len as isize) as usize));
 }

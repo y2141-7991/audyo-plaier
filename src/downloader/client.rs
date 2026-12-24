@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use thiserror::Error;
 
+use crate::downloader::music_search;
+
 #[derive(Clone, Debug)]
 struct ClientConfig {
     client_name: String,
@@ -25,6 +27,10 @@ trait ClientStrategy: Send + Sync {
     fn build_headers(&self, base_url: &'static str) -> HeaderMap;
     fn client_name(&self) -> &str;
     fn client_number(&self) -> u32;
+    /// Clients whose player answers only for a visitor session.
+    fn needs_visitor_data(&self) -> bool {
+        false
+    }
 }
 
 pub struct AndroidClient {
@@ -122,6 +128,85 @@ impl ClientStrategy for AndroidClient {
     }
 }
 
+/// YouTube's Apple Vision Pro app. As of Dec 2026 its player answers with plain stream
+/// URLs that need no signature solving and no PO token, and googlevideo serves every
+/// byte range of them (the Android client's get cut off after 1 MiB). Same values as
+/// yt-dlp's `visionos` client: update together when YouTube changes it.
+pub struct VisionOsClient {
+    client_config: ClientConfig,
+}
+
+impl VisionOsClient {
+    fn new() -> Self {
+        Self {
+            client_config: ClientConfig {
+                client_name: "VISIONOS".to_string(),
+                client_version: "1.02".to_string(),
+                user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15".to_string(),
+                language: "en".to_string(),
+                country: "US".to_string(),
+                extra_config: json!({
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471"
+                }),
+            },
+        }
+    }
+}
+
+impl ClientStrategy for VisionOsClient {
+    fn config(&self) -> &ClientConfig {
+        &self.client_config
+    }
+    fn build_payload(&self, video_id: &str) -> Value {
+        let c = &self.client_config;
+        json!({
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "hl": c.language,
+                    "gl": c.country,
+                    "clientName": c.client_name,
+                    "clientVersion": c.client_version,
+                    "deviceMake": c.extra_config["deviceMake"],
+                    "deviceModel": c.extra_config["deviceModel"],
+                    "osName": c.extra_config["osName"],
+                    "osVersion": c.extra_config["osVersion"],
+                    "userAgent": c.user_agent,
+                }
+            },
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        })
+    }
+    fn build_headers(&self, base_url: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "User-Agent",
+            HeaderValue::from_str(&self.client_config.user_agent).unwrap(),
+        );
+        headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+        headers.insert("X-Youtube-Client-Name", HeaderValue::from_static("101"));
+        headers.insert(
+            "X-Youtube-Client-Version",
+            HeaderValue::from_str(&self.client_config.client_version).unwrap(),
+        );
+        headers.insert("Origin", HeaderValue::from_static(base_url));
+        headers
+    }
+    fn client_name(&self) -> &str {
+        "VISIONOS"
+    }
+    fn client_number(&self) -> u32 {
+        101
+    }
+    fn needs_visitor_data(&self) -> bool {
+        true
+    }
+}
+
 pub struct YoutubeClient {
     http: Client,
     strategy: Arc<dyn ClientStrategy>,
@@ -130,6 +215,8 @@ pub struct YoutubeClient {
 impl YoutubeClient {
     const API_YOUTUBE_URL: &'static str = "https://www.youtube.com/youtubei/v1/player";
     const YOUTUBE_URL: &'static str = "https://www.youtube.com";
+    const VISITOR_URL: &'static str =
+        "https://music.youtube.com/youtubei/v1/music/get_search_suggestions";
 
     fn new(strategy: Arc<dyn ClientStrategy>) -> Self {
         let client = Client::builder()
@@ -144,12 +231,26 @@ impl YoutubeClient {
     pub fn default_android() -> Self {
         Self::new(Arc::new(AndroidClient::new()))
     }
+    pub fn default_visionos() -> Self {
+        Self::new(Arc::new(VisionOsClient::new()))
+    }
+    /// The stream URLs only serve the client that asked for them: download with this.
+    pub fn user_agent(&self) -> &str {
+        &self.strategy.config().user_agent
+    }
     fn set_strategy(&mut self, strategy: Arc<dyn ClientStrategy>) {
         self.strategy = strategy
     }
     pub async fn get_video_info(&self, video_id: &str) -> Result<VideoInfo> {
-        let headers = self.strategy.build_headers(Self::YOUTUBE_URL);
-        let payload = self.strategy.build_payload(video_id);
+        let mut headers = self.strategy.build_headers(Self::YOUTUBE_URL);
+        let mut payload = self.strategy.build_payload(video_id);
+        if self.strategy.needs_visitor_data() {
+            let visitor_data = self.fetch_visitor_data().await?;
+            payload["context"]["client"]["visitorData"] = json!(visitor_data);
+            if let Ok(value) = HeaderValue::from_str(&visitor_data) {
+                headers.insert("X-Goog-Visitor-Id", value);
+            }
+        }
 
         let response = self
             .http
@@ -166,11 +267,49 @@ impl YoutubeClient {
         self.parse_player_payload(player_response, video_id)
     }
 
+    /// An anonymous visitor session, from the cheapest YouTube Music call that hands one out.
+    async fn fetch_visitor_data(&self) -> Result<String> {
+        let body = json!({
+            "context": {"client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": music_search::CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }},
+            "input": "",
+        });
+        let response = self
+            .http
+            .post(Self::VISITOR_URL)
+            .query(&[("prettyPrint", "false")])
+            .header("Origin", "https://music.youtube.com")
+            .header("User-Agent", music_search::BROWSER_UA)
+            .json(&body)
+            .send()
+            .await?;
+        response.error_for_status_ref()?;
+        let value: Value = response.json().await?;
+        value
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| YtdlError::ParseError("no visitorData from YouTube Music".into()))
+    }
+
     fn parse_player_payload(
         &self,
         player_response: PlayerResponse,
         video_id: &str,
     ) -> Result<VideoInfo> {
+        if let Some(status) = player_response.playability_status {
+            if status.status != "OK" {
+                return Err(YtdlError::PlayabilityError {
+                    status: status.status,
+                    reason: status.reason.unwrap_or_default(),
+                });
+            }
+        }
         let details = player_response
             .video_details
             .ok_or_else(|| YtdlError::VideoNotFound(video_id.to_string()))?;
@@ -226,8 +365,15 @@ pub struct VideoInfo {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct PlayerResponse {
+    playability_status: Option<PlayabilityStatus>,
     video_details: Option<VideoDetails>,
     streaming_data: Option<StreamingData>,
+}
+
+#[derive(Deserialize, Debug)]
+struct PlayabilityStatus {
+    status: String,
+    reason: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -247,7 +393,7 @@ struct StreamingData {
     expires_in_seconds: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatResponse {
     itag: Option<u32>,
@@ -260,22 +406,28 @@ pub struct FormatResponse {
     bitrate: Option<u32>,
     pub mime_type: Option<String>,
     quality: Option<String>,
+    content_length: Option<String>,
 }
 
 impl FormatResponse {
-    pub fn is_audio(&self) -> bool {
+    /// Audio-only AAC in MP4, e.g. itag 140.
+    pub fn is_aac_audio(&self) -> bool {
         self.mime_type
             .as_deref()
-            .is_some_and(|m| m.starts_with("audio/"))
+            .is_some_and(|m| m.starts_with("audio/mp4"))
     }
 
-    /// Muxed, non-fragmented `video/mp4` stream carrying an AAC audio track.
-    /// Unlike YouTube's adaptive audio-only streams (served as fragmented MP4,
-    /// which symphonia's isomp4 demuxer fails to decode), these decode reliably.
+    /// Muxed `video/mp4` stream carrying an AAC audio track. YouTube no longer
+    /// returns these to most clients.
     pub fn is_progressive_audio(&self) -> bool {
         self.mime_type
             .as_deref()
             .is_some_and(|m| m.starts_with("video/") && m.contains("mp4a"))
+    }
+
+    /// Size in bytes, which YouTube sends as a string.
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length.as_deref()?.parse().ok()
     }
 
     pub fn bitrate(&self) -> u32 {
@@ -323,3 +475,20 @@ pub enum YtdlError {
 }
 
 pub type Result<T> = std::result::Result<T, YtdlError>;
+
+impl YtdlError {
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Request(e) if e.status() == Some(reqwest::StatusCode::FORBIDDEN))
+    }
+
+    /// One-line message for the UI, without the long signed stream URL.
+    pub fn short(self) -> String {
+        match self {
+            Self::Request(e) if e.status() == Some(reqwest::StatusCode::FORBIDDEN) => {
+                "YouTube refused the audio stream (403 Forbidden)".to_string()
+            }
+            Self::Request(e) => e.without_url().to_string(),
+            e => e.to_string(),
+        }
+    }
+}

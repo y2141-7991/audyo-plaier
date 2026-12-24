@@ -19,7 +19,7 @@ panic = "abort"
 [dependencies]
 color-eyre = "0.6.5"
 crossterm = {version="0.29.0", features = ["bracketed-paste"]}
-glob = "0.3.2"
+glob = "0.3.2"  
 ratatui = { version="0.29.0", features = ["crossterm"] }
 rodio = { version = "0.20.1", features = ["symphonia-all"] }
 tokio = { version = "1.45.1", features = ["full"] }

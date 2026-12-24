@@ -17,7 +17,7 @@ use ratatui::{
 };
 use ratatui::{
     text::Line,
-    widgets::{Clear, Gauge, Padding},
+    widgets::{Clear, Gauge, Padding, Wrap},
 };
 
 mod audyo;
@@ -26,10 +26,15 @@ use audyo::service::AudioService;
 mod app;
 use app::App;
 
+use crate::app::{LyricsStatus, SearchStage, ToastKind};
 use crate::audyo::service::AudioEvent;
+use crate::downloader::media_downloader::generate_filename;
+use crate::ui::lyrics::LyricsView;
 
 mod downloader;
 mod events;
+mod lyrics;
+mod paths;
 mod ui;
 
 const CUSTOM_LABEL_COLOR: Color = tailwind::WHITE;
@@ -143,6 +148,7 @@ impl App<'_> {
         if self.show_help {
             self.render_help_popup(frame);
         }
+        self.render_toast(frame);
     }
     fn render_donut(&mut self, frame: &mut ratatui::Frame, area: Rect) {
         let track = if let Some(extract_track_name) = &self.audio_service.current_audio {
@@ -160,7 +166,18 @@ impl App<'_> {
             .title(format!(" {}: {}", status, track));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        frame.render_widget(&self.donut, inner);
+        // Lyrics take the donut's place when found; otherwise (or while loading) the donut stays.
+        match &self.lyrics.status {
+            LyricsStatus::Ready(lyrics) if self.show_lyrics => frame.render_widget(
+                LyricsView {
+                    lyrics,
+                    position: self.audio_service.position(),
+                    length: self.audio_service.length,
+                },
+                inner,
+            ),
+            _ => frame.render_widget(&self.donut, inner),
+        }
     }
     fn render_list_files(&mut self, frame: &mut ratatui::Frame, area: Rect) {
         let folder_items: Vec<_> = self
@@ -258,17 +275,125 @@ impl App<'_> {
     }
 
     fn render_search_popup(&mut self, frame: &mut ratatui::Frame) {
-        let area = _popup(frame.area(), 50, 25);
-
+        let area = _popup(frame.area(), 60, 60);
+        frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title("Download")
+            .title(" Search songs on YouTube Music, or paste a link ")
             .style(Style::default().fg(Color::Yellow));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
 
-        let paragraph = Paragraph::new(self.text.value())
+        let [input_area, body] =
+            Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(inner);
+        let input = Paragraph::new(self.text.value())
             .style(Style::default().fg(Color::White))
-            .block(block);
+            .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(input, input_area);
 
+        let hint = |text: &'static str| {
+            Paragraph::new(text)
+                .style(Style::default().fg(Color::DarkGray))
+                .centered()
+        };
+        match &mut self.search {
+            SearchStage::Input => {
+                frame.set_cursor_position((
+                    input_area.x + 1 + self.text.cursor_width(),
+                    input_area.y + 1,
+                ));
+                frame.render_widget(hint("Enter: search · Esc: close"), body);
+            }
+            SearchStage::Searching { .. } => {
+                frame.render_widget(hint("Searching… (Esc: cancel)"), body);
+            }
+            SearchStage::Results { songs, .. } if songs.is_empty() => {
+                frame.render_widget(hint("No songs found · Esc: edit search"), body);
+            }
+            SearchStage::Results { songs, state } => {
+                let [list_area, hint_area] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+                let downloaded: std::collections::HashSet<_> = self
+                    .audio_folder
+                    .files
+                    .iter()
+                    .filter_map(|f| std::path::Path::new(f).file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .collect();
+                let dim = Style::default().fg(Color::DarkGray);
+                let items: Vec<ListItem> = songs
+                    .iter()
+                    .map(|song| {
+                        let have = downloaded.contains(&generate_filename(&song.title, "m4a"));
+                        let mut meta = song.artist.clone();
+                        if !song.album.is_empty() {
+                            meta.push_str(&format!(" · {}", song.album));
+                        }
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                if have { "✓ " } else { "  " },
+                                Style::default().fg(Color::Green),
+                            ),
+                            Span::styled(
+                                song.title.clone(),
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(format!("  {meta}"), dim),
+                            Span::styled(format!("  {}", song.duration), dim),
+                        ]))
+                    })
+                    .collect();
+                let list = List::new(items)
+                    .highlight_style(Style::default().fg(Color::Black).bg(Color::Green))
+                    .highlight_symbol(" >");
+                frame.render_stateful_widget(list, list_area, state);
+                frame.render_widget(
+                    hint("j/k: select · Enter: download · Esc: edit search"),
+                    hint_area,
+                );
+            }
+        }
+    }
+
+    /// Message box in the top-right corner; errors in red.
+    fn render_toast(&self, frame: &mut ratatui::Frame) {
+        let Some(toast) = &self.toast else { return };
+        let screen = frame.area();
+        let (title, color) = match toast.kind {
+            ToastKind::Info => (" Info ", Color::Cyan),
+            ToastKind::Error => (" Error ", Color::Red),
+        };
+        // Borders and padding take 4 columns.
+        let text_width = toast
+            .text
+            .lines()
+            .map(|l| Line::from(l).width())
+            .max()
+            .unwrap_or(0) as u16;
+        let width = (text_width + 4)
+            .clamp(20, (screen.width / 2).max(20))
+            .min(screen.width);
+        let inner_width = width.saturating_sub(4).max(1);
+        let rows: u16 = toast
+            .text
+            .lines()
+            .map(|l| (Line::from(l).width() as u16).div_ceil(inner_width).max(1))
+            .sum();
+        let height = (rows + 2).min(screen.height);
+        let area = Rect::new(screen.right() - width, screen.y, width, height);
+
+        let paragraph = Paragraph::new(toast.text.as_str())
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(Color::White))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(color))
+                    .title(title)
+                    .padding(Padding::horizontal(1)),
+            );
         frame.render_widget(Clear, area);
         frame.render_widget(paragraph, area);
     }
@@ -303,7 +428,7 @@ impl App<'_> {
             Line::from(vec![
                 Span::styled("    ↑/↓    ", Style::default().fg(Color::Cyan)),
                 Span::raw("Up down volume of second button"),
-            ]), 
+            ]),
             Line::from(""),
             Line::from(vec![Span::styled(
                 "  DOWNLOAD",
@@ -311,21 +436,29 @@ impl App<'_> {
             )]),
             Line::from(vec![
                 Span::styled("    s      ", Style::default().fg(Color::Cyan)),
-                Span::raw("Open download"),
-            ]),
-            Line::from(vec![
-                Span::styled("    Ctrl+V ", Style::default().fg(Color::Cyan)),
-                Span::raw("Paste URL"),
+                Span::raw("Search songs / paste link"),
             ]),
             Line::from(vec![
                 Span::styled("    Enter  ", Style::default().fg(Color::Cyan)),
-                Span::raw("Processing download"),
+                Span::raw("Search, download selected"),
+            ]),
+            Line::from(vec![
+                Span::styled("    j/k    ", Style::default().fg(Color::Cyan)),
+                Span::raw("Select a result"),
+            ]),
+            Line::from(vec![
+                Span::styled("    Esc    ", Style::default().fg(Color::Cyan)),
+                Span::raw("Back, close"),
             ]),
             Line::from(""),
             Line::from(vec![Span::styled(
                 "  OTHER",
                 Style::default().fg(Color::Yellow),
             )]),
+            Line::from(vec![
+                Span::styled("    L      ", Style::default().fg(Color::Cyan)),
+                Span::raw("Toggle lyrics"),
+            ]),
             Line::from(vec![
                 Span::styled("    r      ", Style::default().fg(Color::Cyan)),
                 Span::raw("Reload folder"),
